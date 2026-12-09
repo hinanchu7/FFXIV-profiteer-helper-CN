@@ -13,6 +13,7 @@ public sealed class PluginConfiguration : IPluginConfiguration
     public UiLanguage Language { get; set; } = UiLanguage.Chinese;
     public int MinimumUnitPrice { get; set; } = 1;
     public bool AutoFillNewListings { get; set; } = true;
+    public bool AutoFillNewListingQuantity { get; set; }
 
     internal bool Upgrade()
     {

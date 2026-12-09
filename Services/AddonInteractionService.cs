@@ -110,8 +110,29 @@ public sealed unsafe class AddonInteractionService
         var name = MemoryHelper.ReadSeStringNullTerminated((nint)namePtr).TextValue;
         const char hqMarker = '\uE03C';
         dialog = new SellDialogSnapshot((nint)addon, name.Replace(hqMarker.ToString(), "").Trim(),
-            name.Contains(hqMarker), addon->AskingPrice->Value);
+            name.Contains(hqMarker), addon->AskingPrice->Value,
+            addon->Quantity == null ? null : addon->Quantity->Value);
         return dialog.ItemName.Length > 0 && dialog.UnitPrice >= 0;
+    }
+
+    public int? SetListingQuantity(int suggested, int available, int original)
+    {
+        var addon = GetRetainerSell();
+        if (addon == null || addon->Quantity == null)
+            return null;
+
+        var input = addon->Quantity;
+        var target = Math.Min(suggested, Math.Min(available, input->Data.Max));
+        if (target < Math.Max(1, input->Data.Min) || input->Value != original)
+            return null;
+
+        if (target == original)
+            return target;
+        if (input->IsActive)
+            return null;
+
+        input->SetValue(target);
+        return input->Value == target ? target : null;
     }
 
     public bool SetAskingPrice(uint price)

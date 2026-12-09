@@ -46,6 +46,13 @@ public sealed class MainWindow : Window
             configuration.AutoFillNewListings = autoFill;
             plugin.SaveConfiguration();
         }
+
+        var autoQuantity = configuration.AutoFillNewListingQuantity;
+        if (ImGui.Checkbox(T("AutoQuantity"), ref autoQuantity))
+        {
+            configuration.AutoFillNewListingQuantity = autoQuantity;
+            plugin.SaveConfiguration();
+        }
         ImGui.EndDisabled();
 
         ImGui.Spacing();

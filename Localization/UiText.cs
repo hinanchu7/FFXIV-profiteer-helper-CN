@@ -7,6 +7,7 @@ public static class UiText
         {
             ["MinimumPrice"] = ("最低单价", "Minimum unit price"),
             ["AutoFill"] = ("新上架时自动填价", "Fill prices on new listings"),
+            ["AutoQuantity"] = ("自动填数量（24 小时笔均）", "Fill quantity from 24-hour sales"),
             ["Preview"] = ("Preview 预览", "Preview"),
             ["Apply"] = ("Apply 全部改价", "Apply all"),
             ["ApplyOne"] = ("改价", "Reprice"),
@@ -36,6 +37,10 @@ public static class UiText
             ["ListingItemUnverified"] = ("无法核对上架物品，请手动填写单价。", "Could not verify the item in the listing window. Enter a price manually."),
             ["CheckingNewListing"] = ("正在查询四区行情 · {0}", "Querying the four Chinese data centers · {0}"),
             ["NewListingFilled"] = ("{0} · 单价 {1:N0} 金（{2} / {3}），请核对后点确定。", "{0} · {1:N0} gil each ({2} / {3}). Review and confirm."),
+            ["NewListingQuantity"] = ("24 小时成交 {0:N0} 笔 · 笔均向上取整 {1:N0} 件 · 上架数量 {2:N0} 件", "{0:N0} sales in 24 hours · rounded average {1:N0} · listing quantity {2:N0}"),
+            ["QuantityHistoryUnavailable"] = ("四区成交数据不完整，请手动填写数量。", "Sales history is incomplete. Enter the quantity manually."),
+            ["QuantityNoSales"] = ("24 小时内无同品质成交，请手动填写数量。", "No sales of this quality in 24 hours. Enter the quantity manually."),
+            ["QuantityUnchanged"] = ("请手动核对上架数量。", "Review the listing quantity manually."),
         };
 
     public static string Get(UiLanguage language, string key)

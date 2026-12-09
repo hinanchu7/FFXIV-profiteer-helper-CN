@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^v\d+\.\d+\.\d+(\.\d+)?$')]
-    [string] $Tag = 'v1.0.2',
+    [string] $Tag = 'v1.0.3',
 
     [ValidatePattern('^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')]
     [string] $Repository,

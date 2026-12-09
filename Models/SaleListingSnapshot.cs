@@ -21,7 +21,8 @@ public sealed record SaleListingSnapshot(
            (ListingId == 0 || other.ListingId == 0 || ListingId == other.ListingId);
 }
 
-public readonly record struct SellDialogSnapshot(nint Address, string ItemName, bool IsHq, int UnitPrice)
+public readonly record struct SellDialogSnapshot(
+    nint Address, string ItemName, bool IsHq, int UnitPrice, int? Quantity = null)
 {
     public bool Matches(string name, bool isHq)
         => IsHq == isHq && string.Equals(ItemName, name, StringComparison.Ordinal);

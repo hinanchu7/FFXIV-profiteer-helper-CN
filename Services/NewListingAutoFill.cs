@@ -32,7 +32,8 @@ internal sealed class NewListingAutoFill : IDisposable
     private NewListing? openedItem;
     private nint windowAddress;
     private long openedAt;
-    private int originalPrice;
+    private int? originalPrice;
+    private int? originalQuantity;
     private CancellationTokenSource? cancellation;
     private Task<IReadOnlyDictionary<ItemQuality, MarketQuoteResult>>? lookup;
 
@@ -57,7 +58,8 @@ internal sealed class NewListingAutoFill : IDisposable
         lifecycle.RegisterListener(AddonEvent.PreFinalize, SellAddon, OnSellClosed);
     }
 
-    private bool Enabled => configuration.AutoFillNewListings && !controller.IsRunning
+    private bool Enabled => (configuration.AutoFillNewListings || configuration.AutoFillNewListingQuantity)
+        && !controller.IsRunning
         && player.IsLoaded && player.ContentId != 0
         && player.CurrentWorld.RowId == player.HomeWorld.RowId
         && condition[ConditionFlag.OccupiedSummoningBell];
@@ -76,7 +78,7 @@ internal sealed class NewListingAutoFill : IDisposable
         if (retainerId != 0 && item.BaseItemId != 0)
         {
             menuItem = new NewListing(new ItemQuality(item.BaseItemId, item.IsHq),
-                dataReader.ResolveItemName(item.BaseItemId), player.ContentId, retainerId);
+                dataReader.ResolveItemName(item.BaseItemId), player.ContentId, retainerId, (int)item.Quantity);
         }
     }
 
@@ -120,22 +122,16 @@ internal sealed class NewListingAutoFill : IDisposable
 
         if (lookup == null)
         {
-            var ownedRetainers = dataReader.ReadRetainers();
-            if (!ownedRetainers.Any(retainer => retainer.Id == item.RetainerId))
-            {
-                Print(Text("OwnRetainersUnavailable"));
-                CancelPending();
-                return;
-            }
-
-            originalPrice = dialog.UnitPrice;
-            cancellation = new CancellationTokenSource();
-            lookup = universalis.QueryAsync([item.Key], player.HomeWorld.RowId, ownedRetainers, cancellation.Token);
-            Print(Format("CheckingNewListing", item.Name));
+            StartLookup(item, dialog);
             return;
         }
 
-        if (dialog.UnitPrice != originalPrice)
+        if (!configuration.AutoFillNewListings || originalPrice != dialog.UnitPrice)
+            originalPrice = null;
+        if (!configuration.AutoFillNewListingQuantity || originalQuantity != dialog.Quantity)
+            originalQuantity = null;
+
+        if (originalPrice == null && originalQuantity == null)
         {
             CancelPending();
             return;
@@ -150,8 +146,72 @@ internal sealed class NewListingAutoFill : IDisposable
         if (lookup.Exception is { } error)
             Plugin.Log.Warning(error, "Universalis lookup for the new listing failed.");
 
+        var price = originalPrice;
+        var quantity = originalQuantity;
         CancelPending();
-        var decision = PriceCalculator.Calculate((uint)originalPrice, (uint)configuration.MinimumUnitPrice, result);
+        if (quantity is int expectedQuantity)
+            ApplyQuantity(item, result, expectedQuantity);
+        if (price is int expectedPrice && addons.TryReadSellDialog(out var current) &&
+            current.Address == dialog.Address && current.Matches(item.Name, item.Key.IsHq) &&
+            current.UnitPrice == expectedPrice)
+        {
+            ApplyPrice(item, result, expectedPrice);
+        }
+    }
+
+    private void StartLookup(NewListing item, SellDialogSnapshot dialog)
+    {
+        var ownedRetainers = configuration.AutoFillNewListings ? dataReader.ReadRetainers() : [];
+        if (configuration.AutoFillNewListings)
+        {
+            if (ownedRetainers.Any(retainer => retainer.Id == item.RetainerId))
+                originalPrice = dialog.UnitPrice;
+            else
+                Print(Text("OwnRetainersUnavailable"));
+        }
+
+        if (configuration.AutoFillNewListingQuantity)
+        {
+            if (dialog.Quantity is > 0 && item.AvailableQuantity > 0)
+                originalQuantity = dialog.Quantity;
+            else
+                Print(Text("QuantityUnchanged"));
+        }
+
+        if (originalPrice == null && originalQuantity == null)
+        {
+            CancelPending();
+            return;
+        }
+
+        cancellation = new CancellationTokenSource();
+        lookup = universalis.QueryAsync([item.Key], player.HomeWorld.RowId, ownedRetainers, cancellation.Token,
+            includeRecentSales: originalQuantity.HasValue);
+        Print(Format("CheckingNewListing", item.Name));
+    }
+
+    private void ApplyQuantity(NewListing item, MarketQuoteResult result, int original)
+    {
+        if (result.RecentSales is not { } sales)
+        {
+            Print(Text("QuantityHistoryUnavailable"));
+            return;
+        }
+        if (sales.RoundedQuantity is not int suggested)
+        {
+            Print(Text("QuantityNoSales"));
+            return;
+        }
+
+        var quantity = addons.SetListingQuantity(suggested, item.AvailableQuantity, original);
+        Print(quantity is int applied
+            ? Format("NewListingQuantity", sales.Transactions, suggested, applied)
+            : Text("QuantityUnchanged"));
+    }
+
+    private void ApplyPrice(NewListing item, MarketQuoteResult result, int original)
+    {
+        var decision = PriceCalculator.Calculate((uint)original, (uint)configuration.MinimumUnitPrice, result);
         switch (decision.Kind)
         {
             case PriceDecisionKind.Update when addons.SetAskingPrice(decision.TargetPrice!.Value):
@@ -189,6 +249,8 @@ internal sealed class NewListingAutoFill : IDisposable
     {
         openedItem = null;
         windowAddress = 0;
+        originalPrice = null;
+        originalQuantity = null;
         cancellation?.Cancel();
         cancellation?.Dispose();
         cancellation = null;
@@ -203,5 +265,6 @@ internal sealed class NewListingAutoFill : IDisposable
         CancelPending();
     }
 
-    private sealed record NewListing(ItemQuality Key, string Name, ulong CharacterId, ulong RetainerId);
+    private sealed record NewListing(ItemQuality Key, string Name, ulong CharacterId, ulong RetainerId,
+        int AvailableQuantity);
 }
