@@ -2,7 +2,7 @@
   "Author": "profiteer-helper contributors",
   "Name": "profiteer-helper",
   "InternalName": "profiteer-helper",
-  "AssemblyVersion": "1.0.0.0",
+  "AssemblyVersion": "1.0.1.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "Punchline": "国服四区最低竞争价减 1 金，支持批量改价和上架填价。",

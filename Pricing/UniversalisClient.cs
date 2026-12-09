@@ -31,7 +31,10 @@ internal sealed class UniversalisClient : IDisposable
     };
 
     public UniversalisClient()
-        => http.DefaultRequestHeaders.UserAgent.ParseAdd("profiteer-helper/1.0");
+    {
+        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.1";
+        http.DefaultRequestHeaders.UserAgent.ParseAdd($"profiteer-helper/{version}");
+    }
 
     public async Task<IReadOnlyDictionary<ItemQuality, MarketQuoteResult>> QueryAsync(
         IReadOnlyCollection<ItemQuality> requested,

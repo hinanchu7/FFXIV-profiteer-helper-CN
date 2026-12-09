@@ -1,3 +1,5 @@
+using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Game.Command;
 using Dalamud.IoC;
 using Dalamud.Interface.Windowing;
@@ -14,6 +16,7 @@ namespace ProfiteerHelper;
 public sealed class Plugin : IDalamudPlugin
 {
     private const string CommandName = "/profiteer";
+    private static readonly string[] SaleWindows = ["RetainerSellList", "RetainerSell"];
 
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
@@ -44,6 +47,8 @@ public sealed class Plugin : IDalamudPlugin
     {
         Configuration = PluginInterface.GetPluginConfig() as PluginConfiguration ?? new PluginConfiguration();
         Configuration.Normalize();
+        if (Configuration.Upgrade())
+            SaveConfiguration();
 
         DataReader = new RetainerDataReader(GameGui, DataManager, Log);
         Addons = new AddonInteractionService(GameGui, DataManager, Log);
@@ -74,6 +79,8 @@ public sealed class Plugin : IDalamudPlugin
         PluginInterface.UiBuilder.Draw += windowSystem.Draw;
         PluginInterface.UiBuilder.OpenMainUi += OpenMainUi;
         PluginInterface.UiBuilder.OpenConfigUi += OpenMainUi;
+        AddonLifecycle.RegisterListener(AddonEvent.PostSetup, SaleWindows, OnSaleWindowOpened);
+        AddonLifecycle.RegisterListener(AddonEvent.PostShow, SaleWindows, OnSaleWindowOpened);
         Framework.Update += OnFrameworkUpdate;
 
         Log.Information("profiteer-helper initialized.");
@@ -87,6 +94,12 @@ public sealed class Plugin : IDalamudPlugin
 
     private void OnCommand(string command, string arguments)
         => mainWindow.Toggle();
+
+    private void OnSaleWindowOpened(AddonEvent type, AddonArgs args)
+    {
+        if (!Controller.IsRunning)
+            OpenMainUi();
+    }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
@@ -112,6 +125,7 @@ public sealed class Plugin : IDalamudPlugin
 
     public void Dispose()
     {
+        AddonLifecycle.UnregisterListener(OnSaleWindowOpened);
         Framework.Update -= OnFrameworkUpdate;
         PluginInterface.UiBuilder.Draw -= windowSystem.Draw;
         PluginInterface.UiBuilder.OpenMainUi -= OpenMainUi;

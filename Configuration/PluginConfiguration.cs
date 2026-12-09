@@ -7,10 +7,22 @@ namespace ProfiteerHelper.Configuration;
 [Serializable]
 public sealed class PluginConfiguration : IPluginConfiguration
 {
-    public int Version { get; set; } = 1;
+    private const int CurrentVersion = 2;
+
+    public int Version { get; set; } = CurrentVersion;
     public UiLanguage Language { get; set; } = UiLanguage.Chinese;
     public int MinimumUnitPrice { get; set; } = 1;
-    public bool AutoFillNewListings { get; set; }
+    public bool AutoFillNewListings { get; set; } = true;
+
+    internal bool Upgrade()
+    {
+        if (Version >= CurrentVersion)
+            return false;
+
+        AutoFillNewListings = true;
+        Version = CurrentVersion;
+        return true;
+    }
 
     public void Normalize()
     {

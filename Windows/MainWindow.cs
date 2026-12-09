@@ -27,6 +27,7 @@ public sealed class MainWindow : Window
         : base("profiteer-helper###ProfiteerHelperMain")
     {
         this.plugin = plugin;
+        Flags |= ImGuiWindowFlags.NoFocusOnAppearing;
         Size = new Vector2(1120, 660);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
@@ -348,7 +349,9 @@ public sealed class MainWindow : Window
 
     private void DrawLog()
     {
-        DrawSectionTitle(T("Log"));
+        if (!ImGui.CollapsingHeader($"{T("Log")}###SessionLog"))
+            return;
+
         if (ImGui.Button(T("Clear")))
         {
             plugin.Controller.ClearLog();
