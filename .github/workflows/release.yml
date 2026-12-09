@@ -1,0 +1,53 @@
+name: Package Dalamud plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Get the pinned Dalamud CN API 15 build
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'dalamud-cn.7z'
+          $dalamud = Join-Path $env:RUNNER_TEMP 'profiteer-dalamud-cn'
+          $url = 'https://raw.githubusercontent.com/ottercorp/dalamud-distrib/6923fd57997f1e65bd9e214ea85ab74216d04485/latest.7z'
+          $sha256 = '65B66FA65285B1408586B654FC6402B3B74AF91DDE70E7AA836DE8B14EB2D450'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $sha256) {
+            throw 'Dalamud CN distribution checksum mismatch.'
+          }
+          New-Item -ItemType Directory -Path $dalamud -Force | Out-Null
+          tar.exe -xf $archive -C $dalamud
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $dalamud 'Dalamud.dll'))) {
+            throw 'Could not extract the Dalamud CN reference assemblies.'
+          }
+          "DALAMUD_HOME=$dalamud" >> $env:GITHUB_ENV
+
+      - name: Test pricing rules
+        run: dotnet test tests/ProfiteerHelper.Tests/ProfiteerHelper.Tests.csproj --configuration Release
+
+      - name: Package plugin and repository manifest
+        shell: pwsh
+        run: ./scripts/Package.ps1 -Tag $env:GITHUB_REF_NAME -Repository $env:GITHUB_REPOSITORY
+
+      - name: Publish installer assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag "dist/$tag/latest.zip" "dist/$tag/repo.json" --verify-tag --latest --title $tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,19 @@
+namespace ProfiteerHelper.Models;
+
+public sealed record SaleListingSnapshot(
+    ulong ListingId,
+    ulong RetainerId,
+    ushort ContainerIndex,
+    int VisualIndex,
+    uint ItemId,
+    string ItemName,
+    bool IsHq,
+    bool IsMannequin,
+    int Quantity,
+    uint CurrentPrice);
+
+public readonly record struct SellDialogSnapshot(nint Address, string ItemName, bool IsHq, int UnitPrice)
+{
+    public bool Matches(string name, bool isHq)
+        => IsHq == isHq && string.Equals(ItemName, name, StringComparison.Ordinal);
+}
