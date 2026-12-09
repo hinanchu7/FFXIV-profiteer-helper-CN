@@ -16,7 +16,7 @@ namespace ProfiteerHelper;
 public sealed class Plugin : IDalamudPlugin
 {
     private const string CommandName = "/profiteer";
-    private static readonly string[] SaleWindows = ["RetainerSellList", "RetainerSell"];
+    private static readonly string[] SaleWindows = [AddonInteractionService.SellList, AddonInteractionService.SellDialog];
 
     [PluginService] internal static IDalamudPluginInterface PluginInterface { get; private set; } = null!;
     [PluginService] internal static ICommandManager CommandManager { get; private set; } = null!;
@@ -38,9 +38,6 @@ public sealed class Plugin : IDalamudPlugin
     private readonly NewListingAutoFill autoFill;
 
     internal PluginConfiguration Configuration { get; }
-    internal RetainerDataReader DataReader { get; }
-    internal AddonInteractionService Addons { get; }
-    internal AutoRetainerBridgeClient Bridge { get; }
     internal RepricingController Controller { get; }
 
     public Plugin()
@@ -50,9 +47,8 @@ public sealed class Plugin : IDalamudPlugin
         if (Configuration.Upgrade())
             SaveConfiguration();
 
-        DataReader = new RetainerDataReader(GameGui, DataManager, Log);
-        Addons = new AddonInteractionService(GameGui, DataManager, Log);
-        Bridge = new AutoRetainerBridgeClient(PluginInterface, Log);
+        var dataReader = new RetainerDataReader(GameGui, DataManager, Log);
+        var addons = new AddonInteractionService(GameGui, DataManager, Log);
         marketbuddy = new MarketbuddyLockClient(PluginInterface, Log);
         Controller = new RepricingController(
             Configuration,
@@ -61,12 +57,11 @@ public sealed class Plugin : IDalamudPlugin
             Condition,
             universalis,
             Log,
-            DataReader,
-            Addons,
-            Bridge,
+            dataReader,
+            addons,
             marketbuddy);
         autoFill = new NewListingAutoFill(AddonLifecycle, ContextMenu, ChatGui, PlayerState, Condition,
-            Configuration, Addons, DataReader, universalis, Controller);
+            Configuration, addons, dataReader, universalis, Controller);
 
         mainWindow = new MainWindow(this);
         windowSystem.AddWindow(mainWindow);
@@ -136,7 +131,6 @@ public sealed class Plugin : IDalamudPlugin
         autoFill.Dispose();
         Controller.Dispose();
         universalis.Dispose();
-        Bridge.Dispose();
         marketbuddy.Dispose();
     }
 }

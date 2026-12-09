@@ -1,1106 +1,418 @@
-using Dalamud.Game.ClientState.Conditions;
 using System.Threading;
 using System.Threading.Tasks;
+using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin.Services;
 using ProfiteerHelper.Configuration;
 using ProfiteerHelper.Integrations;
-using ProfiteerHelper.Localization;
 using ProfiteerHelper.Models;
 using ProfiteerHelper.Pricing;
 
 namespace ProfiteerHelper.Services;
 
-public sealed class RepricingController : IDisposable
+internal sealed class RepricingController : IDisposable
 {
     private const int UiTimeoutMs = 10_000;
     private const int AcknowledgementTimeoutMs = 15_000;
-    private const int BridgeEndTimeoutMs = 35_000;
-    private const int HeartbeatIntervalMs = 5_000;
-    private const int LocalActionIntervalMs = 250;
-    private const int SellListSettleMs = 5_000;
-    private const int MaxLogEntries = 500;
 
     private readonly PluginConfiguration configuration;
-    private readonly IPlayerState playerState;
+    private readonly IPlayerState player;
     private readonly IClientState clientState;
     private readonly ICondition condition;
     private readonly UniversalisClient universalis;
     private readonly IPluginLog log;
-    private readonly RetainerDataReader dataReader;
+    private readonly RetainerDataReader reader;
     private readonly AddonInteractionService addons;
-    private readonly AutoRetainerBridgeClient bridge;
     private readonly MarketbuddyLockClient marketbuddy;
-    private readonly ServerActionThrottle serverThrottle = new();
+    private readonly ServerActionThrottle throttle = new();
 
-    private RepricingPhase phase = RepricingPhase.Idle;
-    private long phaseEnteredAt;
-    private long pauseStartedAt;
-    private long lastLocalActionAt;
-    private long nextHeartbeatAt;
-    private uint startingTerritory;
-    private ulong startingCharacterId;
-    private string jobId = string.Empty;
-    private ulong[] selectedRetainerIds = [];
-    private ulong currentRetainerId;
-    private string currentRetainerName = string.Empty;
-    private List<ulong> pendingListingIds = [];
-    private int listingIndex;
-    private SaleListingSnapshot? currentListing;
-    private uint pendingTargetPrice;
-    private MarketQuote? currentQuote;
-    private nint currentDialog;
-    private IReadOnlyList<RetainerInfo> ownedRetainers = [];
-    private CancellationTokenSource? lookupCancellation;
-    private Task<IReadOnlyDictionary<ItemQuality, MarketQuoteResult>>? lookup;
-    private IReadOnlyDictionary<ItemQuality, MarketQuoteResult> quotes = new Dictionary<ItemQuality, MarketQuoteResult>();
+    private SaleSession? session;
+    private Phase phase;
+    private long startedAt;
+    private CancellationTokenSource? requestCancellation;
+    private Task<IReadOnlyDictionary<ItemQuality, MarketQuoteResult>>? request;
+    private ListingPriceRow[] targets = [];
+    private int targetIndex;
+    private uint targetPrice;
+    private bool previewOnly;
+    private bool stopRequested;
 
-    public bool IsPreview { get; private set; }
-    private bool pauseRequested;
-    private bool cancellationSent;
-    private bool cancellationIsUserStop;
+    public bool IsRunning => phase != Phase.Idle;
+    public bool CanStop => IsRunning && !stopRequested;
+    public bool CanStart => !IsRunning && session != null && SellListIsAvailable();
+    public IReadOnlyList<ListingPriceRow> Rows { get; private set; } = [];
+    public string? Notice { get; private set; }
 
-    public bool IsRunning { get; private set; }
-    public bool IsPaused { get; private set; }
-    public bool PausePending => pauseRequested && !IsPaused;
-    public bool IsStopping => phase is RepricingPhase.Cancelling or RepricingPhase.WaitingForBridgeEnd;
-    public string CurrentRetainerName => currentRetainerName;
-    public string CurrentItemName => currentListing?.ItemName ?? string.Empty;
-    public int CurrentRetainerNumber => currentRetainerId == 0 ? ProcessedRetainers : Math.Min(TotalRetainers, ProcessedRetainers + 1);
-    public int TotalRetainers { get; private set; }
-    public int ProcessedRetainers { get; private set; }
-    public int CurrentItemNumber => currentListing == null ? Math.Min(listingIndex, TotalItems) : Math.Min(listingIndex + 1, TotalItems);
-    public int TotalItems { get; private set; }
-    public string LastStatus { get; private set; }
-    public RepricingSummary Summary { get; } = new();
-    public IReadOnlyList<SessionLogEntry> Entries => entries;
-    private readonly List<SessionLogEntry> entries = [];
-
-    internal RepricingController(
-        PluginConfiguration configuration,
-        IPlayerState playerState,
-        IClientState clientState,
-        ICondition condition,
-        UniversalisClient universalis,
-        IPluginLog log,
-        RetainerDataReader dataReader,
-        AddonInteractionService addons,
-        AutoRetainerBridgeClient bridge,
+    public RepricingController(PluginConfiguration configuration, IPlayerState player,
+        IClientState clientState, ICondition condition, UniversalisClient universalis,
+        IPluginLog log, RetainerDataReader reader, AddonInteractionService addons,
         MarketbuddyLockClient marketbuddy)
     {
         this.configuration = configuration;
-        this.playerState = playerState;
+        this.player = player;
         this.clientState = clientState;
         this.condition = condition;
         this.universalis = universalis;
         this.log = log;
-        this.dataReader = dataReader;
+        this.reader = reader;
         this.addons = addons;
-        this.bridge = bridge;
         this.marketbuddy = marketbuddy;
-
-        LastStatus = Text("Idle");
-        bridge.RetainerReady += OnRetainerReady;
-        bridge.JobEnded += OnJobEnded;
     }
 
-    public bool Start(IReadOnlyCollection<ulong> selectedIds, bool preview)
+    public void Start(bool preview, ListingPriceRow? selected = null)
     {
-        if (IsRunning)
-        {
-            return false;
-        }
+        RefreshSession();
+        if (!CanStart || session is not { } activeSession)
+            return;
 
         configuration.Normalize();
-        if (!bridge.TryGetProtocolVersion(out var protocolVersion)
-           || protocolVersion != AutoRetainerBridgeClient.RequiredProtocolVersion)
+        var retainers = reader.ReadRetainers();
+        var owner = retainers.FirstOrDefault(retainer => retainer.Id == activeSession.RetainerId);
+        if (owner == null)
         {
-            LastStatus = Text("DependencyRequired");
-            return false;
-        }
-
-        if (!playerState.IsLoaded
-           || playerState.ContentId == 0
-           || playerState.CurrentWorld.RowId != playerState.HomeWorld.RowId)
-        {
-            LastStatus = Text("HomeWorldRequired");
-            return false;
-        }
-
-        if (!condition[ConditionFlag.OccupiedSummoningBell] || !addons.IsReadyVisible("RetainerList"))
-        {
-            LastStatus = Text("RetainerListRequired");
-            return false;
-        }
-
-        var retainers = dataReader.ReadRetainers();
-        var availableById = retainers.Where(x => x.Available).ToDictionary(x => x.Id);
-        var validatedSelection = selectedIds
-            .Where(availableById.ContainsKey)
-            .Distinct()
-            .ToArray();
-        if (validatedSelection.Length == 0)
-        {
-            LastStatus = Text("SelectAtLeastOne");
-            return false;
-        }
-
-        ResetRunState();
-        selectedRetainerIds = validatedSelection;
-        ownedRetainers = retainers;
-        IsPreview = preview;
-        TotalRetainers = selectedRetainerIds.Length;
-        startingCharacterId = playerState.ContentId;
-        startingTerritory = clientState.TerritoryType;
-        jobId = Guid.NewGuid().ToString("N");
-
-        var marketbuddyLocked = marketbuddy.TryAcquire();
-        var startResult = bridge.Start(jobId, selectedRetainerIds);
-        if (startResult != 0)
-        {
-            marketbuddy.Release();
-            jobId = string.Empty;
-            LastStatus = Format("StartRejected", DescribeStartResult(startResult));
-            return false;
-        }
-
-        IsRunning = true;
-        nextHeartbeatAt = Environment.TickCount64 + HeartbeatIntervalMs;
-        SetPhase(RepricingPhase.WaitingForRetainerReady);
-        LastStatus = Format("JobStarted", TotalRetainers);
-        AddGeneralLog(SessionLogLevel.Info, LastStatus);
-        if (marketbuddyLocked)
-        {
-            AddGeneralLog(SessionLogLevel.Info, Text("MarketbuddyLocked"));
-        }
-        return true;
-    }
-
-    public void RequestPause()
-    {
-        if (!IsRunning || IsPaused || IsStopping)
-        {
+            Notice = "OwnRetainersUnavailable";
             return;
         }
 
-        pauseRequested = true;
-        LastStatus = Text("Pausing");
-    }
-
-    public void Resume()
-    {
-        if (!IsRunning || !IsPaused || IsStopping)
+        var listings = reader.ReadCurrentListings();
+        if (selected == null)
         {
-            return;
+            var rows = listings.Select(listing => new ListingPriceRow(listing)).ToArray();
+            Rows = rows;
+            if (rows.Length == 0)
+            {
+                Notice = owner.MarketItemCount > 0 ? "ListingsLoading" : "NoListings";
+                return;
+            }
+            targets = rows;
+        }
+        else
+        {
+            var current = listings.FirstOrDefault(selected.Listing.MatchesListing);
+            if (!Rows.Contains(selected) || current == null)
+            {
+                selected.Note = "ListingGone";
+                return;
+            }
+            selected.Listing = current;
+            selected.Note = null;
+            targets = [selected];
         }
 
-        var now = Environment.TickCount64;
-        if (pauseStartedAt > 0)
-        {
-            var pausedFor = now - pauseStartedAt;
-            phaseEnteredAt += pausedFor;
-        }
-        pauseStartedAt = 0;
-        IsPaused = false;
-        pauseRequested = false;
-        LastStatus = Text("Running");
-    }
-
-    public void RequestStop()
-    {
-        if (!IsRunning || IsStopping)
-        {
-            return;
-        }
-
-        cancellationIsUserStop = true;
-        LastStatus = Text("Stopping");
-        CancelLookup();
-        AddGeneralLog(SessionLogLevel.Info, Text("Stopped"));
-        IsPaused = false;
-        pauseRequested = false;
-        SetPhase(RepricingPhase.Cancelling);
-    }
-
-    public void ClearLog()
-        => entries.Clear();
-
-    public void HandleUnhandledException(Exception exception)
-    {
-        log.Error(exception, "Unhandled exception in repricing state machine.");
-        BeginAbort(
-            configuration.Language == UiLanguage.Chinese
-                ? "调价状态机发生未处理异常，正在安全停止。"
-                : "The repricing state machine encountered an unhandled error and is stopping safely.");
+        previewOnly = preview;
+        targetIndex = 0;
+        requestCancellation = new CancellationTokenSource();
+        request = universalis.QueryAsync(
+            targets.Where(row => !row.Listing.IsMannequin).Select(row => ItemKey(row.Listing)).ToArray(),
+            player.HomeWorld.RowId, retainers, requestCancellation.Token);
+        Notice = "Fetching";
+        SetPhase(Phase.Fetching);
     }
 
     public void Tick()
     {
+        RefreshSession();
         if (!IsRunning)
-        {
             return;
-        }
 
-        SendHeartbeatIfDue();
-        if (!IsRunning)
-        {
-            return;
-        }
-
-        if (phase is not RepricingPhase.Cancelling and not RepricingPhase.WaitingForBridgeEnd
-           && !ValidateEnvironment())
-        {
-            BeginAbort(Text("EnvironmentChanged"));
-        }
-
-        if (phase == RepricingPhase.Cancelling)
-        {
-            TickCancellation();
-            return;
-        }
-
-        if (phase == RepricingPhase.WaitingForBridgeEnd)
-        {
-            if (PhaseTimedOut(BridgeEndTimeoutMs))
-            {
-                FinishLocal(100);
-            }
-            return;
-        }
-
-        if (pauseRequested && CanPauseAtCurrentPhase())
-        {
-            pauseRequested = false;
-            IsPaused = true;
-            pauseStartedAt = Environment.TickCount64;
-            LastStatus = Text("Paused");
-        }
-
-        if (IsPaused)
-        {
-            return;
-        }
-
-        try
-        {
-            TickPhase();
-        }
-        catch (Exception ex)
-        {
-            log.Error(ex, "Unhandled repricing state-machine error.");
-            BeginAbort(ex.Message);
-        }
-    }
-
-    private void TickPhase()
-    {
         switch (phase)
         {
-            case RepricingPhase.WaitingForRetainerReady:
+            case Phase.Fetching:
+                TickFetching();
                 break;
-
-            case RepricingPhase.WaitingForRetainerMenu:
-                TickWaitingForRetainerMenu();
+            case Phase.NextListing:
+                TickNextListing();
                 break;
-
-            case RepricingPhase.WaitingForSellList:
-                TickWaitingForSellList();
+            case Phase.ContextMenu:
+                TickContextMenu();
                 break;
-
-            case RepricingPhase.PreparingItem:
-                TickPreparingItem();
+            case Phase.PriceDialog:
+                TickPriceDialog();
                 break;
-
-            case RepricingPhase.WaitingForContextMenu:
-                TickWaitingForContextMenu();
-                break;
-
-            case RepricingPhase.WaitingForSellDialog:
-                TickWaitingForSellDialog();
-                break;
-
-            case RepricingPhase.WaitingForQuotes:
-                TickWaitingForQuotes();
-                break;
-
-            case RepricingPhase.WaitingForConfirmThrottle:
-                TickWaitingForConfirmThrottle();
-                break;
-
-            case RepricingPhase.WaitingForAcknowledgement:
-                TickWaitingForAcknowledgement();
-                break;
-
-            case RepricingPhase.WaitingForSellListAfterItem:
-                TickWaitingForSellListAfterItem();
-                break;
-
-            case RepricingPhase.ClosingRetainerSellList:
-                TickClosingRetainerSellList();
-                break;
-
-            case RepricingPhase.WaitingForRetainerMenuAfterClose:
-                TickWaitingForRetainerMenuAfterClose();
-                break;
-
-            case RepricingPhase.CompletingRetainer:
-                TickCompletingRetainer();
+            case Phase.Acknowledgement:
+                TickAcknowledgement();
                 break;
         }
     }
 
-    private void TickWaitingForRetainerMenu()
+    private void TickFetching()
     {
-        if (PhaseTimedOut(UiTimeoutMs))
+        if (request is not { IsCompleted: true } completed)
+            return;
+
+        var prices = completed.IsCompletedSuccessfully ? completed.Result : null;
+        if (completed.Exception is { } exception)
+            log.Warning(exception, "Universalis lookup failed.");
+
+        foreach (var row in targets)
         {
-            BeginAbort(Text("UiTimeout"));
+            if (!row.Listing.IsMannequin)
+                row.Market = prices?.GetValueOrDefault(ItemKey(row.Listing)) ?? MarketQuoteResult.Unavailable;
+        }
+
+        ReleaseRequest();
+        if (previewOnly)
+        {
+            Finish();
             return;
         }
 
-        if (dataReader.ActiveRetainerId != currentRetainerId)
+        marketbuddy.TryAcquire();
+        Notice = "Applying";
+        SetPhase(Phase.NextListing);
+    }
+
+    private void TickNextListing()
+    {
+        if (targetIndex == targets.Length)
         {
+            Finish();
             return;
         }
 
-        if (addons.IsReadyVisible("SelectString") && CanUseLocalUi())
+        var row = targets[targetIndex];
+        if (row.Listing.IsMannequin || row.Market == null)
         {
-            if (addons.SelectViewItemsForSale())
-            {
-                MarkLocalUi();
-                SetPhase(RepricingPhase.WaitingForSellList);
-            }
+            Advance();
             return;
         }
 
-        if (addons.IsReadyVisible("Talk") && CanUseLocalUi())
+        if (!SellListIsAvailable())
         {
-            if (addons.AdvanceTalk())
-            {
-                MarkLocalUi();
-            }
+            if (HasTimedOut(UiTimeoutMs))
+                Abort("DialogChanged");
             return;
+        }
+
+        if (!throttle.CanAct())
+            return;
+
+        var current = reader.ReadCurrentListings().FirstOrDefault(row.Listing.MatchesListing);
+        if (current == null)
+        {
+            row.Note = "ListingGone";
+            Advance();
+            return;
+        }
+        row.Listing = current;
+        if (current.CurrentPrice == 0)
+        {
+            row.Note = "ListingsLoading";
+            Advance();
+            return;
+        }
+        var decision = PriceCalculator.Calculate(current.CurrentPrice, (uint)configuration.MinimumUnitPrice, row.Market);
+        if (decision.Kind != PriceDecisionKind.Update)
+        {
+            Advance();
+            return;
+        }
+
+        if (addons.OpenListing(current.VisualIndex))
+        {
+            targetPrice = decision.TargetPrice!.Value;
+            SetPhase(Phase.ContextMenu);
+        }
+        else if (HasTimedOut(UiTimeoutMs))
+        {
+            Abort("UiTimeout");
         }
     }
 
-    private void TickWaitingForSellList()
+    private void TickContextMenu()
     {
-        if (!addons.IsReadyVisible("RetainerSellList"))
+        if (HasTimedOut(UiTimeoutMs))
         {
-            if (PhaseTimedOut(UiTimeoutMs))
-            {
-                BeginAbort(Text("UiTimeout"));
-            }
+            Abort("UiTimeout");
             return;
         }
 
-        var expectedCount = dataReader.FindRetainer(currentRetainerId)?.MarketItemCount ?? 0;
-        var listings = dataReader.ReadCurrentListings();
-        var settled = PhaseElapsedMs() >= SellListSettleMs;
-        if (settled && listings.Count < expectedCount)
+        switch (addons.SelectAdjustPrice())
         {
-            AddGeneralLog(SessionLogLevel.Error, Format("PartialListings", listings.Count, expectedCount));
-        }
-
-        if (listings.Count == 0 && settled)
-        {
-            if (expectedCount == 0)
-                AddGeneralLog(SessionLogLevel.Info, Text("NoListings"));
-            pendingListingIds = [];
-            TotalItems = 0;
-            SetPhase(RepricingPhase.ClosingRetainerSellList);
-            return;
-        }
-
-        if (listings.Count > 0 && (listings.Count >= expectedCount || settled))
-        {
-            pendingListingIds = listings.Select(x => x.ListingId).Distinct().ToList();
-            listingIndex = 0;
-            TotalItems = pendingListingIds.Count;
-            var requested = listings.Where(listing => !listing.IsMannequin).Select(Key).ToArray();
-            lookupCancellation = new CancellationTokenSource();
-            lookup = universalis.QueryAsync(requested, playerState.HomeWorld.RowId, ownedRetainers,
-                lookupCancellation.Token);
-            SetPhase(RepricingPhase.WaitingForQuotes);
-            return;
-        }
-
-        if (PhaseTimedOut(UiTimeoutMs))
-        {
-            BeginAbort(Text("UiTimeout"));
-        }
-    }
-
-    private void TickWaitingForQuotes()
-    {
-        if (lookup == null || !lookup.IsCompleted)
-            return;
-
-        if (lookup.IsCompletedSuccessfully)
-        {
-            quotes = lookup.Result;
-        }
-        else
-        {
-            log.Warning(lookup.Exception, "Universalis lookup failed.");
-            quotes = new Dictionary<ItemQuality, MarketQuoteResult>();
-        }
-        CancelLookup();
-        SetPhase(RepricingPhase.PreparingItem);
-    }
-
-    private static ItemQuality Key(SaleListingSnapshot listing) => new(listing.ItemId, listing.IsHq);
-
-    private void TickPreparingItem()
-    {
-        if (listingIndex >= pendingListingIds.Count)
-        {
-            currentListing = null;
-            SetPhase(RepricingPhase.ClosingRetainerSellList);
-            return;
-        }
-
-        var listingId = pendingListingIds[listingIndex];
-        currentQuote = null;
-        var refreshed = dataReader.ReadCurrentListings();
-        var listing = refreshed.FirstOrDefault(x => x.ListingId == listingId);
-        if (listing == null)
-        {
-            AddItemLog(
-                SessionLogLevel.Skipped,
-                null,
-                null,
-                null,
-                Text("ListingGone"),
-                itemNameOverride: $"Listing {listingId}");
-            listingIndex++;
-            return;
-        }
-
-        currentListing = listing;
-        if (listing.IsMannequin)
-        {
-            AddItemLog(SessionLogLevel.Skipped, listing.CurrentPrice, null, listing.CurrentPrice, Text("Mannequin"));
-            listingIndex++;
-            currentListing = null;
-            return;
-        }
-
-        var decision = GetDecision(listing);
-        currentQuote = decision.Quote;
-        if (IsPreview || decision.Kind is not PriceDecisionKind.Update)
-        {
-            RecordDecision(listing, decision);
-            listingIndex++;
-            currentListing = null;
-            return;
-        }
-
-        if (!CanUseLocalUi())
-        {
-            return;
-        }
-
-        if (addons.OpenListing(listing.VisualIndex))
-        {
-            MarkLocalUi();
-            SetPhase(RepricingPhase.WaitingForContextMenu);
-            return;
-        }
-
-        if (PhaseTimedOut(UiTimeoutMs))
-        {
-            FailCurrentItem(Text("UiTimeout"));
-        }
-    }
-
-    private void TickWaitingForContextMenu()
-    {
-        if (PhaseTimedOut(UiTimeoutMs))
-        {
-            FailCurrentItem(Text("UiTimeout"));
-            return;
-        }
-
-        if (addons.IsReadyVisible("ContextMenu") && CanUseLocalUi())
-        {
-            switch (addons.SelectAdjustPrice())
-            {
-                case AdjustPriceActionState.Available:
-                    MarkLocalUi();
-                    SetPhase(RepricingPhase.WaitingForSellDialog);
-                    break;
-
-                case AdjustPriceActionState.Unavailable:
-                    log.Debug(
-                        "Listing {ListingId} has no Adjust Price context-menu action; skipping as non-repriceable.",
-                        currentListing?.ListingId ?? 0UL);
-                    MarkLocalUi();
-                    SkipCurrentItem(Text("NonRepriceable"));
-                    break;
-            }
-            return;
-        }
-    }
-
-    private void TickWaitingForSellDialog()
-    {
-        var listing = currentListing;
-        if (listing != null && addons.TryReadSellDialog(out var dialog))
-        {
-            if (!dataReader.IsListingStillPresent(listing) || !dialog.Matches(listing.ItemName, listing.IsHq))
-            {
-                SkipCurrentItem(Text("ListingGone"));
-                return;
-            }
-
-            listing = listing with { CurrentPrice = (uint)dialog.UnitPrice };
-            currentListing = listing;
-            var decision = GetDecision(listing);
-            currentQuote = decision.Quote;
-            if (decision.Kind != PriceDecisionKind.Update)
-            {
-                RecordDecision(listing, decision);
-                addons.CancelSellDialog();
-                SetPhase(RepricingPhase.WaitingForSellListAfterItem);
-                return;
-            }
-
-            currentDialog = dialog.Address;
-            pendingTargetPrice = decision.TargetPrice!.Value;
-            SetPhase(RepricingPhase.WaitingForConfirmThrottle);
-            return;
-        }
-
-        if (PhaseTimedOut(UiTimeoutMs))
-            FailCurrentItem(Text("UiTimeout"));
-    }
-
-    private PriceDecision GetDecision(SaleListingSnapshot listing)
-        => PriceCalculator.Calculate(listing.CurrentPrice, (uint)configuration.MinimumUnitPrice,
-            quotes.GetValueOrDefault(Key(listing), MarketQuoteResult.Unavailable));
-
-    private void RecordDecision(SaleListingSnapshot listing, PriceDecision decision)
-    {
-        switch (decision.Kind)
-        {
-            case PriceDecisionKind.Unavailable:
-                AddItemLog(SessionLogLevel.Error, listing.CurrentPrice, decision.Quote?.UnitPrice,
-                    null, Format("QuoteUnavailable", string.Join("、", decision.UnavailableCenters)));
+            case AdjustPriceActionState.Available:
+                SetPhase(Phase.PriceDialog);
                 break;
-
-            case PriceDecisionKind.NoEligibleCompetitor:
-                AddItemLog(SessionLogLevel.Skipped, listing.CurrentPrice, null, null, Text("NoCompetitor"));
-                break;
-
-            case PriceDecisionKind.BelowMinimum:
-                AddItemLog(SessionLogLevel.Skipped, listing.CurrentPrice, decision.Quote?.UnitPrice,
-                    decision.TargetPrice, Format("BelowMinimum", configuration.MinimumUnitPrice));
-                break;
-
-            case PriceDecisionKind.Unchanged:
-                Summary.CountUnchanged();
-                AddItemLog(SessionLogLevel.Info, listing.CurrentPrice, decision.Quote?.UnitPrice,
-                    decision.TargetPrice, Text("Unchanged"), countSummary: false);
-                break;
-
-            case PriceDecisionKind.Update when IsPreview:
-                AddItemLog(SessionLogLevel.Preview, listing.CurrentPrice, decision.Quote?.UnitPrice,
-                    decision.TargetPrice, Text("Previewed"));
+            case AdjustPriceActionState.Unavailable:
+                targets[targetIndex].Note = "NonRepriceable";
+                addons.CloseContextMenu();
+                Advance();
                 break;
         }
     }
 
-    private void TickWaitingForConfirmThrottle()
+    private void TickPriceDialog()
     {
-        if (!serverThrottle.CanAct())
+        if (!addons.TryReadSellDialog(out var dialog))
         {
+            if (HasTimedOut(UiTimeoutMs))
+                Abort("UiTimeout");
             return;
         }
 
-        var listing = currentListing;
-        if (listing == null || !dataReader.IsListingStillPresent(listing))
+        var listing = targets[targetIndex].Listing;
+        if (!dialog.Matches(listing.ItemName, listing.IsHq) ||
+            dialog.UnitPrice != (int)listing.CurrentPrice || !reader.IsListingStillPresent(listing))
         {
-            SkipCurrentItem(Text("ListingGone"));
+            Abort("DialogChanged");
             return;
         }
 
-        if (!addons.TryReadSellDialog(out var dialog) || dialog.Address != currentDialog ||
-            !dialog.Matches(listing.ItemName, listing.IsHq) || dialog.UnitPrice != (int)listing.CurrentPrice)
-        {
-            FailCurrentItem(Text("DialogChanged"));
-            return;
-        }
-
-        if (addons.SetAskingPrice(pendingTargetPrice) && addons.ConfirmAskingPrice())
-        {
-            serverThrottle.Mark();
-            SetPhase(RepricingPhase.WaitingForAcknowledgement);
-            return;
-        }
-
-        FailCurrentItem(Text("UiTimeout"));
-    }
-
-    private void TickWaitingForAcknowledgement()
-    {
-        if (currentListing == null)
-        {
-            BeginAbort(Text("UiTimeout"));
-            return;
-        }
-
-        var dialogClosed = !addons.IsReadyVisible("RetainerSell");
-        var sellListReady = addons.IsReadyVisible("RetainerSellList");
-        var acknowledgedPrice = dataReader.ReadRetainerMarketPrice(currentListing.ContainerIndex);
-        if (dialogClosed && sellListReady && acknowledgedPrice == pendingTargetPrice)
-        {
-            var message = Format(
-                "Updated",
-                currentListing.CurrentPrice,
-                pendingTargetPrice,
-                currentQuote?.UnitPrice ?? 0);
-            AddItemLog(
-                SessionLogLevel.Success,
-                currentListing.CurrentPrice,
-                currentQuote?.UnitPrice,
-                pendingTargetPrice,
-                message);
-            listingIndex++;
-            currentListing = null;
-            pendingTargetPrice = 0;
-            currentQuote = null;
-            SetPhase(RepricingPhase.PreparingItem);
-            return;
-        }
-
-        if (PhaseTimedOut(AcknowledgementTimeoutMs))
-        {
-            FailCurrentItem(Text("AckTimeout"));
-        }
-    }
-
-    private void TickWaitingForSellListAfterItem()
-    {
-        if (PhaseTimedOut(UiTimeoutMs))
-        {
-            BeginAbort(Text("UiTimeout"));
-            return;
-        }
-
-        if (addons.IsReadyVisible("ContextMenu"))
-        {
-            addons.CloseContextMenu();
-            return;
-        }
-
-        if (addons.IsReadyVisible("RetainerSell"))
+        if (!addons.SetAskingPrice(targetPrice) || !addons.ConfirmAskingPrice())
         {
             addons.CancelSellDialog();
+            Abort("UiTimeout");
             return;
         }
 
-        if (addons.IsReadyVisible("RetainerSellList"))
-        {
-            listingIndex++;
-            currentListing = null;
-            pendingTargetPrice = 0;
-            currentQuote = null;
-            SetPhase(RepricingPhase.PreparingItem);
-            return;
-        }
+        throttle.Mark();
+        SetPhase(Phase.Acknowledgement);
     }
 
-    private void TickClosingRetainerSellList()
+    private void TickAcknowledgement()
     {
-        if (PhaseTimedOut(UiTimeoutMs))
+        var row = targets[targetIndex];
+        if (SellListIsAvailable() && reader.ReadRetainerMarketPrice(row.Listing.ContainerIndex) == targetPrice)
         {
-            BeginAbort(Text("UiTimeout"));
-            return;
-        }
-
-        if (addons.IsReadyVisible("RetainerSellList"))
-        {
-            if (CanUseLocalUi() && addons.CloseRetainerSellList())
+            // A confirmed repricing can give the existing stack a new market listing ID.
+            var updated = reader.ReadCurrentListings().FirstOrDefault(row.Listing.MatchesItemAtSlot);
+            if (updated != null && updated.CurrentPrice == targetPrice)
             {
-                MarkLocalUi();
-                SetPhase(RepricingPhase.WaitingForRetainerMenuAfterClose);
-            }
-            return;
-        }
-
-        if (addons.IsReadyVisible("SelectString"))
-        {
-            SetPhase(RepricingPhase.CompletingRetainer);
-            return;
-        }
-    }
-
-    private void TickWaitingForRetainerMenuAfterClose()
-    {
-        if (addons.IsReadyVisible("SelectString"))
-        {
-            SetPhase(RepricingPhase.CompletingRetainer);
-            return;
-        }
-
-        if (PhaseTimedOut(UiTimeoutMs))
-        {
-            BeginAbort(Text("UiTimeout"));
-        }
-    }
-
-    private void TickCompletingRetainer()
-    {
-        if (currentRetainerId == 0 || !bridge.Complete(jobId, currentRetainerId))
-        {
-            BeginAbort(Text("DependencyLost"));
-            return;
-        }
-
-        ProcessedRetainers++;
-        currentRetainerId = 0;
-        pendingListingIds = [];
-        listingIndex = 0;
-        TotalItems = 0;
-        currentListing = null;
-        SetPhase(RepricingPhase.WaitingForRetainerReady);
-    }
-
-    private void TickCancellation()
-    {
-        if (!cancellationSent)
-        {
-            if (addons.CleanupToRetainerMenu() || PhaseTimedOut(UiTimeoutMs))
-            {
-                cancellationSent = true;
-                bridge.Cancel(jobId);
-                SetPhase(RepricingPhase.WaitingForBridgeEnd);
+                row.Listing = updated;
+                row.Note = "Updated";
+                if (stopRequested)
+                    Finish();
+                else
+                    Advance();
+                return;
             }
         }
+
+        if (HasTimedOut(AcknowledgementTimeoutMs))
+            Abort("AckTimeout");
     }
 
-    private void FailCurrentItem(string message)
+    public void Stop()
     {
-        AddItemLog(
-            SessionLogLevel.Error,
-            currentListing?.CurrentPrice,
-            currentQuote?.UnitPrice,
-            pendingTargetPrice == 0 ? null : pendingTargetPrice,
-            message);
-        addons.CloseContextMenu();
-        addons.CancelSellDialog();
-        SetPhase(RepricingPhase.WaitingForSellListAfterItem);
-    }
-
-    private void SkipCurrentItem(string message)
-    {
-        AddItemLog(
-            SessionLogLevel.Skipped,
-            currentListing?.CurrentPrice,
-            null,
-            currentListing?.CurrentPrice,
-            message);
-        addons.CloseContextMenu();
-        addons.CancelSellDialog();
-        SetPhase(RepricingPhase.WaitingForSellListAfterItem);
-    }
-
-    private void BeginAbort(string message)
-    {
-        if (!IsRunning || phase is RepricingPhase.Cancelling or RepricingPhase.WaitingForBridgeEnd)
-        {
+        RefreshSession();
+        if (!IsRunning)
             return;
+
+        switch (phase)
+        {
+            case Phase.Acknowledgement:
+                stopRequested = true;
+                return;
+            case Phase.ContextMenu:
+                addons.CloseContextMenu();
+                break;
+            case Phase.PriceDialog:
+                var listing = targets[targetIndex].Listing;
+                if (addons.TryReadSellDialog(out var dialog) && dialog.Matches(listing.ItemName, listing.IsHq))
+                    addons.CancelSellDialog();
+                break;
         }
 
-        LastStatus = message;
-        CancelLookup();
-        AddGeneralLog(SessionLogLevel.Error, message);
-        IsPaused = false;
-        pauseRequested = false;
-        cancellationIsUserStop = false;
-        SetPhase(RepricingPhase.Cancelling);
+        Finish();
     }
 
-    private void SendHeartbeatIfDue()
+    public void HandleUnhandledException(Exception exception)
     {
-        var now = Environment.TickCount64;
-        if (now < nextHeartbeatAt || string.IsNullOrEmpty(jobId))
+        log.Error(exception, "Unable to process the current retainer listing.");
+        Abort("InternalError");
+    }
+
+    private void RefreshSession()
+    {
+        SaleSession? current = null;
+        if (player.IsLoaded && player.ContentId != 0 && condition[ConditionFlag.OccupiedSummoningBell] &&
+            player.CurrentWorld.RowId == player.HomeWorld.RowId)
         {
+            var retainerId = reader.ActiveRetainerId;
+            var window = addons.GetAddonAddress(AddonInteractionService.SellList);
+            var inNativeAction = phase is Phase.ContextMenu or Phase.PriceDialog or Phase.Acknowledgement;
+            if (retainerId != 0 && window != 0 &&
+                (inNativeAction || addons.IsReadyVisible(AddonInteractionService.SellList)))
+            {
+                current = new SaleSession(player.ContentId, retainerId, clientState.TerritoryType, window);
+            }
+        }
+
+        if (current == session)
             return;
-        }
 
-        nextHeartbeatAt = now + HeartbeatIntervalMs;
-        if (!bridge.TryGetProtocolVersion(out var protocolVersion)
-           || protocolVersion != AutoRetainerBridgeClient.RequiredProtocolVersion
-           || !bridge.SendHeartbeat(jobId, currentRetainerId))
-        {
-            BeginAbort(Text("DependencyLost"));
-        }
+        Finish();
+        Rows = [];
+        session = current;
     }
 
-    private bool ValidateEnvironment()
+    private bool SellListIsAvailable()
+        => addons.IsReadyVisible(AddonInteractionService.SellList) &&
+           !addons.IsReadyVisible(AddonInteractionService.ListingMenu) &&
+           !addons.IsReadyVisible(AddonInteractionService.SellDialog);
+
+    private void Advance()
     {
-        return playerState.IsLoaded
-               && playerState.ContentId == startingCharacterId
-               && playerState.CurrentWorld.RowId == playerState.HomeWorld.RowId
-               && clientState.TerritoryType == startingTerritory
-               && condition[ConditionFlag.OccupiedSummoningBell];
+        targetIndex++;
+        SetPhase(Phase.NextListing);
     }
 
-    private bool CanPauseAtCurrentPhase()
+    private void SetPhase(Phase newPhase)
     {
-        return phase is RepricingPhase.WaitingForRetainerReady
-            or RepricingPhase.WaitingForRetainerMenu
-            or RepricingPhase.WaitingForSellList
-            or RepricingPhase.PreparingItem
-            or RepricingPhase.WaitingForQuotes
-            or RepricingPhase.WaitingForConfirmThrottle
-            or RepricingPhase.ClosingRetainerSellList;
+        phase = newPhase;
+        startedAt = Environment.TickCount64;
     }
 
-    private void OnRetainerReady(string clientId, string eventJobId, ulong retainerId, string retainerName)
-    {
-        if (!IsRunning
-           || clientId != AutoRetainerBridgeClient.ClientId
-           || eventJobId != jobId
-           || !selectedRetainerIds.Contains(retainerId))
-        {
-            return;
-        }
+    private bool HasTimedOut(int timeoutMs) => Environment.TickCount64 - startedAt >= timeoutMs;
 
-        currentRetainerId = retainerId;
-        currentRetainerName = retainerName;
-        pendingListingIds = [];
-        listingIndex = 0;
-        TotalItems = 0;
-        currentListing = null;
-        currentQuote = null;
-        LastStatus = Format("RetainerReady", retainerName);
-        AddGeneralLog(SessionLogLevel.Info, LastStatus);
-        if (phase is not RepricingPhase.Cancelling and not RepricingPhase.WaitingForBridgeEnd)
-        {
-            SetPhase(RepricingPhase.WaitingForRetainerMenu);
-        }
+    private void Abort(string message)
+    {
+        if (targetIndex < targets.Length && phase is not Phase.Fetching)
+            targets[targetIndex].Note = message;
+        Finish(message);
     }
 
-    private void OnJobEnded(string clientId, string eventJobId, int resultCode)
+    private void Finish(string? notice = null)
     {
-        if (!IsRunning
-           || clientId != AutoRetainerBridgeClient.ClientId
-           || eventJobId != jobId)
-        {
-            return;
-        }
-
-        FinishLocal(resultCode);
-    }
-
-    private void FinishLocal(int resultCode)
-    {
-        CancelLookup();
-        var wasUserStop = cancellationIsUserStop;
-        var wasLocalCancellation = phase is RepricingPhase.Cancelling or RepricingPhase.WaitingForBridgeEnd;
-        IsRunning = false;
-        IsPaused = false;
-        pauseRequested = false;
-        cancellationSent = false;
-        cancellationIsUserStop = false;
-        pauseStartedAt = 0;
-        phase = RepricingPhase.Idle;
-        var marketbuddyWasLocked = marketbuddy.Acquired;
+        ReleaseRequest();
         marketbuddy.Release();
-        if (marketbuddyWasLocked)
-        {
-            AddGeneralLog(SessionLogLevel.Info, Text("MarketbuddyUnlocked"));
-        }
-
-        if (wasUserStop)
-        {
-            LastStatus = Text("Stopped");
-        }
-        else if (resultCode == 0)
-        {
-            LastStatus = Format("JobFinished", Text("Completed"));
-            AddGeneralLog(SessionLogLevel.Success, LastStatus);
-        }
-        else if (resultCode != 100 || !wasLocalCancellation)
-        {
-            LastStatus = Format("UnexpectedEnd", resultCode, DescribeEndResult(resultCode));
-            AddGeneralLog(SessionLogLevel.Error, LastStatus);
-        }
-
-        jobId = string.Empty;
-        currentRetainerId = 0;
-        currentListing = null;
-        pendingListingIds = [];
+        targets = [];
+        targetIndex = 0;
+        stopRequested = false;
+        phase = Phase.Idle;
+        Notice = notice;
     }
 
-    private void ResetRunState()
+    private void ReleaseRequest()
     {
-        entries.Clear();
-        Summary.Reset();
-        ProcessedRetainers = 0;
-        TotalRetainers = 0;
-        TotalItems = 0;
-        listingIndex = 0;
-        selectedRetainerIds = [];
-        ownedRetainers = [];
-        quotes = new Dictionary<ItemQuality, MarketQuoteResult>();
-        currentRetainerId = 0;
-        currentRetainerName = string.Empty;
-        currentListing = null;
-        pendingTargetPrice = 0;
-        currentQuote = null;
-        pendingListingIds = [];
-        pauseRequested = false;
-        IsPaused = false;
-        pauseStartedAt = 0;
-        cancellationSent = false;
-        cancellationIsUserStop = false;
-    }
-
-    private void SetPhase(RepricingPhase nextPhase)
-    {
-        phase = nextPhase;
-        phaseEnteredAt = Environment.TickCount64;
-        pauseStartedAt = IsPaused ? phaseEnteredAt : 0;
-    }
-
-    private long PhaseElapsedMs()
-        => Environment.TickCount64 - phaseEnteredAt;
-
-    private bool PhaseTimedOut(int timeoutMs)
-        => PhaseElapsedMs() >= timeoutMs;
-
-    private bool CanUseLocalUi()
-        => Environment.TickCount64 - lastLocalActionAt >= LocalActionIntervalMs;
-
-    private void MarkLocalUi()
-        => lastLocalActionAt = Environment.TickCount64;
-
-    private void AddItemLog(
-        SessionLogLevel level,
-        uint? oldPrice,
-        uint? competitorPrice,
-        uint? targetPrice,
-        string message,
-        bool countSummary = true,
-        string? itemNameOverride = null)
-    {
-        entries.Add(new SessionLogEntry(
-            DateTimeOffset.Now,
-            level,
-            currentRetainerName,
-            itemNameOverride ?? currentListing?.ItemName ?? string.Empty,
-            currentListing?.IsHq ?? false,
-            oldPrice,
-            competitorPrice,
-            targetPrice,
-            message,
-            currentQuote));
-
-        TrimLog();
-        if (countSummary)
-        {
-            Summary.Count(level);
-        }
-    }
-
-    private void AddGeneralLog(SessionLogLevel level, string message)
-    {
-        entries.Add(new SessionLogEntry(
-            DateTimeOffset.Now,
-            level,
-            currentRetainerName,
-            string.Empty,
-            false,
-            null,
-            null,
-            null,
-            message));
-        TrimLog();
-    }
-
-    private void TrimLog()
-    {
-        if (entries.Count > MaxLogEntries)
-        {
-            entries.RemoveRange(0, entries.Count - MaxLogEntries);
-        }
-    }
-
-    private string DescribeStartResult(int resultCode)
-    {
-        return resultCode switch
-        {
-            1 => configuration.Language == UiLanguage.Chinese ? "AutoRetainer-CN 正忙" : "AutoRetainer-CN is busy",
-            2 => Text("RetainerListRequired"),
-            3 => Text("SelectAtLeastOne"),
-            4 => Text("HomeWorldRequired"),
-            5 => Text("InternalError"),
-            -1 => Text("DependencyLost"),
-            _ => resultCode.ToString(CultureInfo.InvariantCulture),
-        };
-    }
-
-    private string DescribeEndResult(int resultCode)
-    {
-        return resultCode switch
-        {
-            100 => Text("Cancelled"),
-            101 => Text("HeartbeatTimeout"),
-            102 => Text("EnvironmentChanged"),
-            103 => Text("UiTimeout"),
-            104 => Text("DependencyLost"),
-            105 => Text("InternalError"),
-            _ => Text("Error"),
-        };
-    }
-
-    private string Text(string key)
-        => UiText.Get(configuration.Language, key);
-
-    private string Format(string key, params object[] args)
-        => UiText.Format(configuration.Language, key, args);
-
-    private void CancelLookup()
-    {
-        lookupCancellation?.Cancel();
-        lookupCancellation?.Dispose();
-        lookupCancellation = null;
-        lookup = null;
+        requestCancellation?.Cancel();
+        requestCancellation?.Dispose();
+        requestCancellation = null;
+        request = null;
     }
 
     public void Dispose()
     {
-        CancelLookup();
-        bridge.RetainerReady -= OnRetainerReady;
-        bridge.JobEnded -= OnJobEnded;
-
-        if (IsRunning && !string.IsNullOrEmpty(jobId))
-        {
-            addons.CleanupToRetainerMenu();
-            bridge.Cancel(jobId);
-        }
-        marketbuddy.Release();
+        Stop();
+        Finish();
     }
 
-    private enum RepricingPhase
+    private static ItemQuality ItemKey(SaleListingSnapshot listing) => new(listing.ItemId, listing.IsHq);
+
+    private readonly record struct SaleSession(ulong CharacterId, ulong RetainerId, uint Territory, nint Window);
+
+    private enum Phase
     {
         Idle,
-        WaitingForRetainerReady,
-        WaitingForRetainerMenu,
-        WaitingForSellList,
-        PreparingItem,
-        WaitingForContextMenu,
-        WaitingForSellDialog,
-        WaitingForQuotes,
-        WaitingForConfirmThrottle,
-        WaitingForAcknowledgement,
-        WaitingForSellListAfterItem,
-        ClosingRetainerSellList,
-        WaitingForRetainerMenuAfterClose,
-        CompletingRetainer,
-        Cancelling,
-        WaitingForBridgeEnd,
+        Fetching,
+        NextListing,
+        ContextMenu,
+        PriceDialog,
+        Acknowledgement,
     }
+}
+
+internal sealed class ListingPriceRow(SaleListingSnapshot listing)
+{
+    public SaleListingSnapshot Listing { get; set; } = listing;
+    public MarketQuoteResult? Market { get; set; }
+    public string? Note { get; set; }
 }

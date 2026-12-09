@@ -15,7 +15,7 @@ namespace ProfiteerHelper.Services;
 
 internal sealed class NewListingAutoFill : IDisposable
 {
-    private const string SellAddon = "RetainerSell";
+    private const string SellAddon = AddonInteractionService.SellDialog;
 
     private readonly IAddonLifecycle lifecycle;
     private readonly IContextMenu contextMenu;

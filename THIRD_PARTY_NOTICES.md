@@ -39,8 +39,8 @@ SOFTWARE.
 - Project: <https://github.com/PunishXIV/AutoRetainer>
 - Copyright (c) 2023 Puni.sh
 - License: BSD 3-Clause
-- Use: AutoRetainer-CN hosts the separately implemented, versioned retainer
-  traversal bridge consumed through Dalamud IPC.
+- Use in earlier versions: AutoRetainer-CN provided the retainer traversal
+  bridge through Dalamud IPC.
 
 BSD 3-Clause License
 

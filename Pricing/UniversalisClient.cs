@@ -32,7 +32,7 @@ internal sealed class UniversalisClient : IDisposable
 
     public UniversalisClient()
     {
-        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.1";
+        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.2";
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"profiteer-helper/{version}");
     }
 

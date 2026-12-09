@@ -16,6 +16,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="..\..\Models\MarketQuote.cs" Link="Source\Models\MarketQuote.cs" />
+    <Compile Include="..\..\Models\SaleListingSnapshot.cs" Link="Source\Models\SaleListingSnapshot.cs" />
     <Compile Include="..\..\Models\PriceDecision.cs" Link="Source\Models\PriceDecision.cs" />
     <Compile Include="..\..\Pricing\PriceCalculator.cs" Link="Source\Pricing\PriceCalculator.cs" />
     <Compile Include="..\..\Services\AdjustPriceActionDetector.cs" Link="Source\Services\AdjustPriceActionDetector.cs" />

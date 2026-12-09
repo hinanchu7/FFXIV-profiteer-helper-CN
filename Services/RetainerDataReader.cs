@@ -51,15 +51,11 @@ public sealed unsafe class RetainerDataReader
             result.Add(new RetainerInfo(
                 retainer->RetainerId,
                 ReadNullTerminatedUtf8(retainer->Name),
-                retainer->MarketItemCount,
-                retainer->Available));
+                retainer->MarketItemCount));
         }
 
         return result;
     }
-
-    public RetainerInfo? FindRetainer(ulong retainerId)
-        => ReadRetainers().FirstOrDefault(x => x.Id == retainerId);
 
     public IReadOnlyList<SaleListingSnapshot> ReadCurrentListings()
     {
@@ -69,7 +65,7 @@ public sealed unsafe class RetainerDataReader
             return [];
         }
 
-        var sellListPtr = gameGui.GetAddonByName("RetainerSellList", 1);
+        var sellListPtr = gameGui.GetAddonByName(AddonInteractionService.SellList, 1);
         if (sellListPtr.IsNull || !sellListPtr.IsReady || !sellListPtr.IsVisible)
         {
             return [];
@@ -83,7 +79,8 @@ public sealed unsafe class RetainerDataReader
         }
 
         var container = inventoryManager->GetInventoryContainer(InventoryType.RetainerMarket);
-        var infoProxy = InfoModule.Instance()->GetInfoProxyItemSearch();
+        var infoModule = InfoModule.Instance();
+        var infoProxy = infoModule == null ? null : infoModule->GetInfoProxyItemSearch();
         if (container == null || !container->IsLoaded || container->Items == null)
         {
             return [];
@@ -136,19 +133,16 @@ public sealed unsafe class RetainerDataReader
             populatedSlotCount++;
 
             var containerIndex = (ushort)inventorySlot;
-            var hasListingMetadata = listingBySlot.TryGetValue(containerIndex, out var listing);
             var isHq = item->Flags.HasFlag(InventoryItem.ItemFlags.HighQuality);
+            var hasListingMetadata = listingBySlot.TryGetValue(containerIndex, out var listing) &&
+                listing.ItemId == item->ItemId && listing.IsHqItem == isHq;
 
-            var marketPrice = inventoryManager->GetRetainerMarketPrice((short)inventorySlot);
-            var price = hasListingMetadata && listing.UnitPrice > 0
-                ? listing.UnitPrice
-                : ClampPrice(marketPrice);
-            var listingId = hasListingMetadata
-                ? listing.ListingId
-                : CreateFallbackListingId(containerIndex, item->ItemId, isHq);
+            var price = ClampPrice(inventoryManager->GetRetainerMarketPrice((short)inventorySlot));
+            if (price == 0 && hasListingMetadata)
+                price = listing.UnitPrice;
 
             result.Add(new SaleListingSnapshot(
-                listingId,
+                hasListingMetadata ? listing.ListingId : 0,
                 activeRetainerId,
                 containerIndex,
                 visualIndex,
@@ -234,10 +228,4 @@ public sealed unsafe class RetainerDataReader
 
     private static uint ClampPrice(ulong price)
         => price > uint.MaxValue ? uint.MaxValue : (uint)price;
-
-    private static ulong CreateFallbackListingId(ushort containerIndex, uint itemId, bool isHq)
-        => 0xF000_0000_0000_0000UL
-           | ((ulong)itemId << 17)
-           | ((ulong)containerIndex << 1)
-           | (isHq ? 1UL : 0UL);
 }

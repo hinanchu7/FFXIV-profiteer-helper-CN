@@ -1,6 +1,5 @@
 using Dalamud.Memory;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using Lumina.Excel.Sheets;
@@ -10,6 +9,9 @@ namespace ProfiteerHelper.Services;
 
 public sealed unsafe class AddonInteractionService
 {
+    internal const string SellList = "RetainerSellList";
+    internal const string SellDialog = "RetainerSell";
+    internal const string ListingMenu = "ContextMenu";
     private const uint AdjustPriceAddonRowId = 6948;
     private const int ContextMenuEntryOffset = 8;
 
@@ -30,80 +32,11 @@ public sealed unsafe class AddonInteractionService
         return !addon.IsNull && addon.IsReady && addon.IsVisible;
     }
 
-    public bool SelectViewItemsForSale()
-    {
-        var addonBase = GetReadyAddon("SelectString");
-        if (addonBase == null)
-        {
-            return false;
-        }
-
-        var addon = (AddonSelectString*)addonBase;
-        var popupMenu = &addon->PopupMenu.PopupMenu;
-        if (popupMenu->EntryNames == null || popupMenu->EntryCount <= 0)
-        {
-            return false;
-        }
-
-        var expectedEntries = new HashSet<string>(StringComparer.Ordinal)
-        {
-            dataManager.GetExcelSheet<Addon>().GetRow(2380).Text.ExtractText(),
-            dataManager.GetExcelSheet<Addon>().GetRow(2381).Text.ExtractText(),
-        };
-
-        for (var index = 0; index < popupMenu->EntryCount; index++)
-        {
-            var entryName = popupMenu->EntryNames[index].Value;
-            if (entryName == null)
-            {
-                continue;
-            }
-
-            var text = MemoryHelper.ReadSeStringNullTerminated((nint)entryName).TextValue;
-            if (!expectedEntries.Contains(text))
-            {
-                continue;
-            }
-
-            FireCallback(addonBase, index);
-            return true;
-        }
-
-        return false;
-    }
-
-    public bool AdvanceTalk()
-    {
-        var addon = GetReadyAddon("Talk");
-        if (addon == null)
-        {
-            return false;
-        }
-
-        var eventValue = stackalloc AtkEvent[1]
-        {
-            new()
-            {
-                Listener = (AtkEventListener*)addon,
-                Target = &AtkStage.Instance()->AtkEventTarget,
-                State = new()
-                {
-                    StateFlags = (AtkEventStateFlags)132,
-                },
-            },
-        };
-        var eventData = stackalloc AtkEventData[1];
-        *eventData = default;
-
-        addon->ReceiveEvent(AtkEventType.MouseDown, 0, eventValue, eventData);
-        addon->ReceiveEvent(AtkEventType.MouseClick, 0, eventValue, eventData);
-        addon->ReceiveEvent(AtkEventType.MouseUp, 0, eventValue, eventData);
-        return true;
-    }
+    internal nint GetAddonAddress(string addonName) => gameGui.GetAddonByName(addonName, 1).Address;
 
     public bool OpenListing(int visualIndex)
     {
-        var addon = GetReadyAddon("RetainerSellList");
+        var addon = GetReadyAddon(SellList);
         if (addon == null || visualIndex is < 0 or >= 20)
         {
             return false;
@@ -115,7 +48,7 @@ public sealed unsafe class AddonInteractionService
 
     public AdjustPriceActionState SelectAdjustPrice()
     {
-        var addon = GetReadyAddon("ContextMenu");
+        var addon = GetReadyAddon(ListingMenu);
         if (addon == null || addon->AtkValuesCount == 0 || addon->AtkValues[0].UInt == 0)
         {
             return AdjustPriceActionState.NotReady;
@@ -225,37 +158,11 @@ public sealed unsafe class AddonInteractionService
     }
 
     public bool CloseContextMenu()
-        => CloseAddon("ContextMenu");
-
-    public bool CloseRetainerSellList()
-        => CloseAddon("RetainerSellList");
-
-    public bool CleanupToRetainerMenu()
-    {
-        if (IsReadyVisible("ContextMenu"))
-        {
-            CloseContextMenu();
-            return false;
-        }
-
-        if (IsReadyVisible("RetainerSell"))
-        {
-            CancelSellDialog();
-            return false;
-        }
-
-        if (IsReadyVisible("RetainerSellList"))
-        {
-            CloseRetainerSellList();
-            return false;
-        }
-
-        return IsReadyVisible("SelectString") || IsReadyVisible("RetainerList");
-    }
+        => CloseAddon(ListingMenu);
 
     private AddonRetainerSell* GetRetainerSell()
     {
-        var addon = gameGui.GetAddonByName("RetainerSell", 1);
+        var addon = gameGui.GetAddonByName(SellDialog, 1);
         return addon.IsNull || !addon.IsReady || !addon.IsVisible
             ? null
             : (AddonRetainerSell*)addon.Address;
