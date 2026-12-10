@@ -6,23 +6,26 @@ namespace ProfiteerHelper.Tests;
 public sealed class SalesQuantityCalculatorTests
 {
     [Theory]
-    [InlineData(501, 10, 51)]
-    [InlineData(500, 10, 50)]
-    [InlineData(1, 1, 1)]
-    [InlineData(0, 0, null)]
-    public void RoundsThePerSaleQuantityUp(long units, int transactions, int? expected)
-        => Assert.Equal(expected, new SalesTotals(units, transactions).RoundedQuantity);
+    [InlineData(new int[] { 10, 99, 10, 10, 10 }, 10)]
+    [InlineData(new int[] { 99, 50, 80, 1 }, 50)]
+    [InlineData(new int[] { 1 }, 1)]
+    [InlineData(new int[] { }, null)]
+    public void UsesAnObservedStackSizeAtTheLowerMedian(int[] quantities, int? expected)
+        => Assert.Equal(new SalesSummary(quantities.Length, expected),
+            SalesQuantityCalculator.Summarize(quantities.ToList()));
 
     [Fact]
-    public void UsesEverySaleAcrossCentersInsteadOfAveragingCenterAverages()
+    public void PoolsTransactionsAcrossCentersWithUnequalSaleCounts()
     {
-        var allSales = new SalesTotals(99, 1)
-            .Add(new SalesTotals(90, 9))
-            .Add(default)
-            .Add(default);
+        const long now = 1_800_000_000;
+        var quantities = new List<int>();
+        quantities.AddRange(SalesQuantityCalculator.GetEligibleQuantities(
+            [new(now, 99, 1, false)], new HashSet<uint> { 1 }, isHq: false, now));
+        quantities.AddRange(SalesQuantityCalculator.GetEligibleQuantities(
+            Enumerable.Repeat(new MarketSale(now, 10, 2, false), 9),
+            new HashSet<uint> { 2 }, isHq: false, now));
 
-        Assert.Equal(10, allSales.Transactions);
-        Assert.Equal(19, allSales.RoundedQuantity);
+        Assert.Equal(new SalesSummary(10, 10), SalesQuantityCalculator.Summarize(quantities));
     }
 
     [Fact]
@@ -42,11 +45,10 @@ public sealed class SalesQuantityCalculatorTests
         ];
         var worlds = new HashSet<uint> { 1, 2 };
 
-        var nq = SalesQuantityCalculator.Count(sales, worlds, isHq: false, now);
-        var hq = SalesQuantityCalculator.Count(sales, worlds, isHq: true, now);
+        var nq = SalesQuantityCalculator.GetEligibleQuantities(sales, worlds, isHq: false, now);
+        var hq = SalesQuantityCalculator.GetEligibleQuantities(sales, worlds, isHq: true, now);
 
-        Assert.Equal(new SalesTotals(101, 2), nq);
-        Assert.Equal(51, nq.RoundedQuantity);
-        Assert.Equal(new SalesTotals(70, 1), hq);
+        Assert.Equal([50, 51], nq);
+        Assert.Equal([70], hq);
     }
 }

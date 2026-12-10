@@ -2,10 +2,10 @@
   "Author": "profiteer-helper contributors",
   "Name": "profiteer-helper",
   "InternalName": "profiteer-helper",
-  "AssemblyVersion": "1.0.3.0",
+  "AssemblyVersion": "1.0.4.0",
   "DalamudApiLevel": 15,
   "ApplicableVersion": "any",
   "Punchline": "国服四区最低竞争价减 1 金，支持批量改价和上架填价。",
-  "Description": "通过 Universalis 查询陆行鸟、莫古力、猫小胖和豆豆柴。打开当前雇员的在售列表后，可预览、逐条或批量改价。新上架可自动填价，并按最近 24 小时的笔均成交量向上取整填写数量。",
+  "Description": "通过 Universalis 查询陆行鸟、莫古力、猫小胖和豆豆柴。打开当前雇员的在售列表后，可预览、逐条或批量改价。新上架可自动填价，并按最近 24 小时同品质成交数量的中位数填写数量。",
   "Tags": ["market", "retainer", "universalis", "cn"]
 }

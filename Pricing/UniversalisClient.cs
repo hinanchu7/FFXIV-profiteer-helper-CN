@@ -35,7 +35,7 @@ internal sealed class UniversalisClient : IDisposable
 
     public UniversalisClient()
     {
-        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.3";
+        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.4";
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"profiteer-helper/{version}");
     }
 
@@ -80,8 +80,7 @@ internal sealed class UniversalisClient : IDisposable
         {
             var failedCenters = new List<string>();
             MarketQuote? best = null;
-            var sales = new SalesTotals();
-            var salesComplete = includeRecentSales;
+            List<int>? quantities = includeRecentSales ? [] : null;
             for (var index = 0; index < Centers.Length; index++)
             {
                 var center = Centers[index];
@@ -90,16 +89,16 @@ internal sealed class UniversalisClient : IDisposable
                     !market.TryGetValue(key.ItemId, out var item))
                 {
                     failedCenters.Add(center);
-                    salesComplete = false;
+                    quantities = null;
                     continue;
                 }
 
-                if (salesComplete)
+                if (quantities != null)
                 {
                     if (item.RecentHistory is { Length: < SalesEntryLimit } history)
-                        sales = sales.Add(SalesQuantityCalculator.Count(history, worldIds, key.IsHq, salesEnd));
+                        quantities.AddRange(SalesQuantityCalculator.GetEligibleQuantities(history, worldIds, key.IsHq, salesEnd));
                     else
-                        salesComplete = false;
+                        quantities = null;
                 }
 
                 if (item.Listings == null)
@@ -132,7 +131,8 @@ internal sealed class UniversalisClient : IDisposable
                     }
                 }
             }
-            results.Add(key, new MarketQuoteResult(best, failedCenters, salesComplete ? sales : null));
+            SalesSummary? sales = quantities == null ? null : SalesQuantityCalculator.Summarize(quantities);
+            results.Add(key, new MarketQuoteResult(best, failedCenters, sales));
         }
         return results;
     }

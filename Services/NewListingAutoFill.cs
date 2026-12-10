@@ -197,7 +197,7 @@ internal sealed class NewListingAutoFill : IDisposable
             Print(Text("QuantityHistoryUnavailable"));
             return;
         }
-        if (sales.RoundedQuantity is not int suggested)
+        if (sales.MedianQuantity is not int suggested)
         {
             Print(Text("QuantityNoSales"));
             return;
