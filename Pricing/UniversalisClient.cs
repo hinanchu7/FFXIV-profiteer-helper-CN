@@ -11,7 +11,8 @@ namespace ProfiteerHelper.Pricing;
 
 internal sealed class UniversalisClient : IDisposable
 {
-    private static readonly string[] Centers = ["陆行鸟", "莫古力", "猫小胖", "豆豆柴"];
+    private const string Region = "中国";
+    private const int MinimumWorldCount = 28;
     private const string ItemFields =
         "itemID,worldUploadTimes,listings.pricePerUnit,listings.hq,listings.worldID," +
         "listings.worldName,listings.retainerID,listings.retainerName,listings.onMannequin";
@@ -24,18 +25,20 @@ internal sealed class UniversalisClient : IDisposable
         PropertyNameCaseInsensitive = true,
     };
 
-    private readonly HttpClient http = new(new HttpClientHandler
-    {
-        AutomaticDecompression = DecompressionMethods.All,
-    })
-    {
-        BaseAddress = new Uri("https://universalis.app/api/v2/"),
-        Timeout = TimeSpan.FromSeconds(12),
-    };
+    private readonly HttpClient http;
 
-    public UniversalisClient()
+    public UniversalisClient() : this(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All })
     {
-        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.4";
+    }
+
+    internal UniversalisClient(HttpMessageHandler handler)
+    {
+        http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://universalis.app/api/v2/"),
+            Timeout = TimeSpan.FromSeconds(12),
+        };
+        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.5";
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"profiteer-helper/{version}");
     }
 
@@ -57,15 +60,20 @@ internal sealed class UniversalisClient : IDisposable
         var salesEnd = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var membershipTask = GetAsync<DataCenter[]>("data-centers", cancellationToken);
         var worldsTask = GetAsync<Dictionary<uint, string>>("worlds", cancellationToken);
-        var marketTasks = Centers.Select(center =>
-            QueryCenterAsync(center, itemIds, includeRecentSales, cancellationToken)).ToArray();
-        await Task.WhenAll(marketTasks.Cast<Task>().Append(membershipTask).Append(worldsTask)).ConfigureAwait(false);
+        var marketTask = QueryRegionAsync(itemIds, includeRecentSales, cancellationToken);
+        await Task.WhenAll(marketTask, membershipTask, worldsTask).ConfigureAwait(false);
 
-        var membership = (await membershipTask.ConfigureAwait(false) ?? [])
-            .Where(center => Centers.Contains(center.Name, StringComparer.Ordinal) && center.Worlds.Length > 0)
-            .ToDictionary(center => center.Name, center => center.Worlds.ToHashSet(), StringComparer.Ordinal);
+        // Universalis may group all mainland worlds under one DC or split them across several.
+        var worldIds = (await membershipTask.ConfigureAwait(false) ?? [])
+            .Where(center => center.Region == Region)
+            .SelectMany(center => center.Worlds ?? [])
+            .Where(id => id != 0)
+            .ToHashSet();
+        var market = await marketTask.ConfigureAwait(false);
+        if (worldIds.Count < MinimumWorldCount || !worldIds.Contains(homeWorldId) || market == null)
+            return keys.ToDictionary(key => key, _ => MarketQuoteResult.Unavailable);
+
         var worldNames = await worldsTask.ConfigureAwait(false) ?? new Dictionary<uint, string>();
-
         var ownedNames = ownedRetainers.Select(retainer => retainer.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var ownedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var retainer in ownedRetainers)
@@ -78,61 +86,50 @@ internal sealed class UniversalisClient : IDisposable
         var results = new Dictionary<ItemQuality, MarketQuoteResult>();
         foreach (var key in keys)
         {
-            var failedCenters = new List<string>();
-            MarketQuote? best = null;
-            List<int>? quantities = includeRecentSales ? [] : null;
-            for (var index = 0; index < Centers.Length; index++)
+            if (!market.TryGetValue(key.ItemId, out var item) || item?.ItemId != key.ItemId)
             {
-                var center = Centers[index];
-                var market = await marketTasks[index].ConfigureAwait(false);
-                if (!membership.TryGetValue(center, out var worldIds) || market == null ||
-                    !market.TryGetValue(key.ItemId, out var item))
+                results.Add(key, MarketQuoteResult.Unavailable);
+                continue;
+            }
+
+            SalesSummary? sales = null;
+            if (includeRecentSales && item.RecentHistory is { Length: < SalesEntryLimit } history)
+            {
+                var quantities = SalesQuantityCalculator.GetEligibleQuantities(history, worldIds, key.IsHq, salesEnd);
+                sales = SalesQuantityCalculator.Summarize(quantities.ToList());
+            }
+
+            if (item.Listings == null)
+            {
+                results.Add(key, new MarketQuoteResult(null, [Region], sales));
+                continue;
+            }
+
+            MarketQuote? best = null;
+            foreach (var listing in item.Listings)
+            {
+                if (listing.Hq != key.IsHq || listing.OnMannequin || listing.PricePerUnit is 0 or > 999_999_999 ||
+                    !worldIds.Contains(listing.WorldId) ||
+                    (listing.WorldId == homeWorldId && IsOwnOrUnidentified(listing, ownedIds, ownedNames)))
                 {
-                    failedCenters.Add(center);
-                    quantities = null;
                     continue;
                 }
 
-                if (quantities != null)
+                var worldName = string.IsNullOrWhiteSpace(listing.WorldName)
+                    ? worldNames.GetValueOrDefault(listing.WorldId, $"#{listing.WorldId}")
+                    : listing.WorldName;
+                var timestamp = item.WorldUploadTimes?.GetValueOrDefault(listing.WorldId) ?? 0;
+                DateTimeOffset? uploaded = timestamp is > 0 and <= 253402300799999
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(timestamp)
+                    : null;
+                if (best == null || listing.PricePerUnit < best.UnitPrice ||
+                    (listing.PricePerUnit == best.UnitPrice && uploaded.HasValue &&
+                     (!best.UploadedAt.HasValue || uploaded > best.UploadedAt)))
                 {
-                    if (item.RecentHistory is { Length: < SalesEntryLimit } history)
-                        quantities.AddRange(SalesQuantityCalculator.GetEligibleQuantities(history, worldIds, key.IsHq, salesEnd));
-                    else
-                        quantities = null;
-                }
-
-                if (item.Listings == null)
-                {
-                    failedCenters.Add(center);
-                    continue;
-                }
-
-                foreach (var listing in item.Listings)
-                {
-                    if (listing.Hq != key.IsHq || listing.OnMannequin || listing.PricePerUnit is 0 or > 999_999_999 ||
-                        !worldIds.Contains(listing.WorldId) ||
-                        (listing.WorldId == homeWorldId && IsOwnOrUnidentified(listing, ownedIds, ownedNames)))
-                    {
-                        continue;
-                    }
-
-                    var worldName = string.IsNullOrWhiteSpace(listing.WorldName)
-                        ? worldNames.GetValueOrDefault(listing.WorldId, $"#{listing.WorldId}")
-                        : listing.WorldName;
-                    var timestamp = item.WorldUploadTimes?.GetValueOrDefault(listing.WorldId) ?? 0;
-                    DateTimeOffset? uploaded = timestamp is > 0 and <= 253402300799999
-                        ? DateTimeOffset.FromUnixTimeMilliseconds(timestamp)
-                        : null;
-                    if (best == null || listing.PricePerUnit < best.UnitPrice ||
-                        (listing.PricePerUnit == best.UnitPrice && uploaded.HasValue &&
-                         (!best.UploadedAt.HasValue || uploaded > best.UploadedAt)))
-                    {
-                        best = new MarketQuote(listing.PricePerUnit, center, worldName, uploaded);
-                    }
+                    best = new MarketQuote(listing.PricePerUnit, Region, worldName, uploaded);
                 }
             }
-            SalesSummary? sales = quantities == null ? null : SalesQuantityCalculator.Summarize(quantities);
-            results.Add(key, new MarketQuoteResult(best, failedCenters, sales));
+            results.Add(key, new MarketQuoteResult(best, [], sales));
         }
         return results;
     }
@@ -142,8 +139,7 @@ internal sealed class UniversalisClient : IDisposable
            || (!string.IsNullOrEmpty(listing.RetainerName) && names.Contains(listing.RetainerName))
            || (string.IsNullOrEmpty(listing.RetainerName) && !ulong.TryParse(listing.RetainerId, out _));
 
-    private async Task<Dictionary<uint, ItemMarket>?> QueryCenterAsync(
-        string center,
+    private async Task<Dictionary<uint, ItemMarket>?> QueryRegionAsync(
         uint[] itemIds,
         bool includeRecentSales,
         CancellationToken cancellationToken)
@@ -153,7 +149,7 @@ internal sealed class UniversalisClient : IDisposable
             ? $"entries={SalesEntryLimit}&entriesWithin={SalesQuantityCalculator.DaySeconds + 60}"
             : "entries=0";
         var itemFields = includeRecentSales ? ItemFields + "," + SalesFields : ItemFields;
-        var path = $"{Uri.EscapeDataString(center)}/{string.Join(",", itemIds)}?{query}&fields=";
+        var path = $"{Uri.EscapeDataString(Region)}/{string.Join(",", itemIds)}?{query}&fields=";
         if (itemIds.Length == 1)
         {
             var item = await GetAsync<ItemMarket>(path + itemFields, cancellationToken).ConfigureAwait(false);
@@ -188,7 +184,7 @@ internal sealed class UniversalisClient : IDisposable
 
     public void Dispose() => http.Dispose();
 
-    private sealed record DataCenter(string Name, uint[] Worlds);
+    private sealed record DataCenter(string Region, uint[]? Worlds);
     private sealed record MultiItemMarket(Dictionary<uint, ItemMarket>? Items);
     private sealed record ItemMarket(
         uint ItemId,

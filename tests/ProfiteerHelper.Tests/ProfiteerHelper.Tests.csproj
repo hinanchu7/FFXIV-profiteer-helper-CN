@@ -15,6 +15,8 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="..\..\Pricing\UniversalisClient.cs" Link="Source\Pricing\UniversalisClient.cs" />
+    <Compile Include="..\..\Models\RetainerInfo.cs" Link="Source\Models\RetainerInfo.cs" />
     <Compile Include="..\..\Models\MarketQuote.cs" Link="Source\Models\MarketQuote.cs" />
     <Compile Include="..\..\Models\SaleListingSnapshot.cs" Link="Source\Models\SaleListingSnapshot.cs" />
     <Compile Include="..\..\Models\PriceDecision.cs" Link="Source\Models\PriceDecision.cs" />
