@@ -38,7 +38,7 @@ internal sealed class UniversalisClient : IDisposable
             BaseAddress = new Uri("https://universalis.app/api/v2/"),
             Timeout = TimeSpan.FromSeconds(12),
         };
-        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.5";
+        var version = typeof(UniversalisClient).Assembly.GetName().Version?.ToString(3) ?? "1.0.6";
         http.DefaultRequestHeaders.UserAgent.ParseAdd($"profiteer-helper/{version}");
     }
 
@@ -78,7 +78,7 @@ internal sealed class UniversalisClient : IDisposable
         var ownedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var retainer in ownedRetainers)
         {
-            var id = retainer.Id.ToString(CultureInfo.InvariantCulture);
+            var id = retainer.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
             ownedIds.Add(id);
             ownedIds.Add(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))));
         }
